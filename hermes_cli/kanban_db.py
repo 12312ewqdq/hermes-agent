@@ -2865,6 +2865,29 @@ def _claimer_id() -> str:
     return f"{host}:{os.getpid()}"
 
 
+def _claimer_is_stale(claim_lock: Optional[str]) -> bool:
+    """True when the claim lock's PID is not this process's PID.
+
+    Used by ``detect_crashed_workers`` to distinguish environment kills
+    (dispatcher restarted by e.g. ``hermes update``, orphaning in-flight
+    workers) from genuine worker crashes. A dead worker whose claim was
+    made by a *different* dispatcher process was almost certainly killed
+    by the environment, not by a task bug — so the task is requeued
+    without consuming the failure budget.
+
+    Returns False on any parse failure (including None) so the caller
+    falls through to the normal failure-counting path.
+    """
+    if not claim_lock:
+        return False
+    try:
+        pid = int(claim_lock.rsplit(":", 1)[-1])
+    except (ValueError, IndexError):
+        return False
+    return pid != os.getpid()
+
+
+
 # ---------------------------------------------------------------------------
 # Task creation / mutation
 # ---------------------------------------------------------------------------
@@ -7542,9 +7565,21 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     ``check_respawn_guard`` defers their respawn until the window clears.
     The ids are returned via the ``_last_rate_limited`` function attribute
     (the public return stays the crashed-only ``list[str]``).
+
+    When a dead worker's exit is ``unknown`` (no reap record — the common
+    case on Windows, where ``reap_worker_zombies`` is a no-op) AND its
+    claim lock was made by a different dispatcher process (claimer PID !=
+    this process), the kill was environmental — e.g. ``hermes update``
+    restarted the gateway and orphaned in-flight workers. Such tasks are
+    released back to ``ready`` WITHOUT counting a failure (a dispatcher
+    restart says nothing about the task itself), exactly like the
+    rate-limited path. The ids are returned via the
+    ``_last_environmental`` function attribute. Genuine crashes (current
+    dispatcher's own worker died) still count normally.
     """
     crashed: list[str] = []
     rate_limited: list[str] = []
+    environmental: list[str] = []
     # Per-crash details collected inside the main txn, used after it
     # closes to run ``_record_task_failure`` (which needs its own
     # write_txn so can't nest). ``protocol_violation`` flags the
@@ -7578,6 +7613,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
             pid = int(row["worker_pid"])
             kind, code = _classify_worker_exit(pid)
             rate_limited_exit = False
+            environmental_exit = False
             if kind == "clean_exit":
                 # Worker subprocess returned 0 but its task is still
                 # ``running`` in the DB — it exited without calling
@@ -7624,6 +7660,31 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                     "pid": pid,
                     "claimer": row["claim_lock"],
                     "exit_code": code,
+                }
+            elif kind == "unknown" and _claimer_is_stale(row["claim_lock"]):
+                # Environmental kill: the dispatcher process that claimed
+                # this task is gone (e.g. ``hermes update`` restarted the
+                # gateway), orphaning the in-flight worker. This says
+                # nothing about the task itself, so release it back to
+                # ``ready`` WITHOUT counting a failure — exactly like the
+                # rate-limited path. On Windows every worker exit is
+                # classified ``unknown`` (reap_worker_zombies is a no-op),
+                # so the claim-lock PID comparison is the only discriminator
+                # between "dispatcher restarted" and "worker genuinely died".
+                protocol_violation = False
+                environmental_exit = True
+                error_text = (
+                    f"pid {pid} not alive; claimer "
+                    f"{row['claim_lock']} != current dispatcher "
+                    f"({_claimer_id()}) — environmental kill "
+                    f"(e.g. hermes update restart), requeued without "
+                    f"counting a failure"
+                )
+                event_kind = "crashed"
+                event_payload = {
+                    "pid": pid,
+                    "claimer": row["claim_lock"],
+                    "environmental": True,
                 }
             else:
                 protocol_violation = False
@@ -7673,6 +7734,15 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                         (error_text[:500], row["id"]),
                     )
                     rate_limited.append(row["id"])
+                elif environmental_exit:
+                    # Environmental kill (dispatcher restarted, worker
+                    # orphaned): requeue WITHOUT counting a failure. No
+                    # ``last_failure_error`` stamp either — the respawn guard
+                    # must not defer a task that was merely orphaned by a
+                    # restart. The error text still rides the run record via
+                    # ``_end_run(error=...)`` above, so the audit trail is
+                    # intact.
+                    environmental.append(row["id"])
                 else:
                     if protocol_violation:
                         # Stamp the failure error now: a below-budget
@@ -7782,6 +7852,9 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     # Same side-channel for rate-limited requeues — these did NOT count a
     # failure and are NOT crashes, so they stay out of the ``crashed`` return.
     detect_crashed_workers._last_rate_limited = rate_limited  # type: ignore[attr-defined]
+    # Same for environmental kills (dispatcher restarted, worker orphaned) —
+    # requeued without counting a failure, so they stay out of ``crashed``.
+    detect_crashed_workers._last_environmental = environmental  # type: ignore[attr-defined]
     return crashed
 
 
